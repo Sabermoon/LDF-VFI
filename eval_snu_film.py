@@ -14,7 +14,6 @@ from accelerate import Accelerator
 from accelerate.logging import get_logger
 from accelerate.utils import set_seed
 from tqdm.auto import tqdm
-import torchvision
 import diffusers
 from einops import rearrange
 
@@ -30,7 +29,8 @@ from training.models.precond import (
 )
 from generate import (
     sample_skip_concat, 
-    VideoFrameLazyReader
+    VideoFrameLazyReader,
+    write_video,
 )
 
 logger = get_logger(__name__, log_level="INFO")
@@ -208,10 +208,6 @@ def main(args):
                 logger.info(f"Time per interp frame: {inference_time / n_interp:.4f}s ({inference_time:.2f}s / {n_interp} frames)")
             output_dir = Path(args.output_dir) / lq_path[i].relative_to(data_dir)
             os.makedirs(output_dir, exist_ok=True)
-            codec_kwargs = {
-                'video_codec': "libx264",
-                'options': {'crf': '10', 'pix_fmt': 'yuv420p'}
-            }
             lq_uint8 = rearrange(torch.cat(lq_list, dim=0), 't c h w -> t h w c')
             pred_uint8 = rearrange(torch.cat(pred_list, dim=0), 't c h w -> t h w c')
 
@@ -225,10 +221,10 @@ def main(args):
             pred_uint8 = pred_uint8[:len(gt_seq)]
 
             # Save videos.
-            torchvision.io.write_video(os.path.join(output_dir, 'pred.mp4'), pred_uint8, fps=args.fps, **codec_kwargs)
-            torchvision.io.write_video(os.path.join(output_dir, 'gt.mp4'), gt_uint8, fps=args.fps, **codec_kwargs)
+            write_video(output_dir / 'pred.mp4', pred_uint8, fps=args.fps)
+            write_video(output_dir / 'gt.mp4', gt_uint8, fps=args.fps)
             if args.save_lq:
-                torchvision.io.write_video(os.path.join(output_dir, 'lq.mp4'), lq_uint8, fps=args.fps / args.temporal_sf, **codec_kwargs)
+                write_video(output_dir / 'lq.mp4', lq_uint8, fps=args.fps / args.temporal_sf)
 
             # Save frames.
             img_dir = Path(args.output_dir) / "imgs"

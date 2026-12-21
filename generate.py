@@ -3,9 +3,11 @@ import logging
 import os
 from pathlib import Path
 import re
+from fractions import Fraction
 from typing import Iterable, List, Optional, Sequence, Union
 from PIL import Image
 
+import av
 import datasets
 import torch
 import torch.nn.functional as F
@@ -13,7 +15,6 @@ from accelerate import Accelerator
 from accelerate.logging import get_logger
 from accelerate.utils import set_seed
 from tqdm.auto import tqdm
-import torchvision
 import diffusers
 from torchcodec.decoders import VideoDecoder
 from einops import rearrange, repeat
@@ -33,6 +34,33 @@ from training.models.precond import (
 )
 
 logger = get_logger(__name__, log_level="INFO")
+
+
+def write_video(path: Union[str, Path], frames: torch.Tensor, fps: float) -> None:
+    if frames.ndim != 4 or frames.shape[-1] != 3:
+        raise ValueError(f"Expected video frames in THWC RGB format, got shape {tuple(frames.shape)}")
+    if frames.dtype != torch.uint8:
+        raise ValueError(f"Expected uint8 video frames, got {frames.dtype}")
+    if frames.shape[0] == 0:
+        raise ValueError("Cannot write a video with no frames")
+    if fps <= 0:
+        raise ValueError(f"FPS must be positive, got {fps}")
+
+    with av.open(str(path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=Fraction(str(fps)))
+        stream.width = frames.shape[2]
+        stream.height = frames.shape[1]
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"crf": "10"}
+
+        for frame in frames:
+            video_frame = av.VideoFrame.from_ndarray(
+                frame.detach().cpu().contiguous().numpy(), format="rgb24"
+            )
+            for packet in stream.encode(video_frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
 
 
 def _natural_key(s: str):
@@ -547,17 +575,13 @@ def main(args):
             os.makedirs(output_dir, exist_ok=True)
             lq_uint8 = rearrange(torch.cat(lq_list, dim=0), 't c h w -> t h w c')
             pred_uint8 = rearrange(torch.cat(pred_list, dim=0), 't c h w -> t h w c')[:(lq_uint8.shape[0] - 1) * args.temporal_sf + 1]
-            codec_kwargs = {
-                'video_codec': "libx264",
-                'options': {'crf': '10', 'pix_fmt': 'yuv420p'}
-            }
             if gt_reader is not None:
-                gt_reader = rearrange(torch.cat(gt_reader, dim=0), 't c h w -> t h w c')
-                pred_uint8 = pred_uint8[:len(gt_reader)]
-                torchvision.io.write_video(os.path.join(output_dir, 'gt.mp4'), pred_uint8, fps=args.fps, **codec_kwargs)
-            torchvision.io.write_video(os.path.join(output_dir, 'pred.mp4'), pred_uint8, fps=args.fps, **codec_kwargs)
+                gt_uint8 = rearrange(gt_reader, 't c h w -> t h w c')
+                pred_uint8 = pred_uint8[:len(gt_uint8)]
+                write_video(output_dir / 'gt.mp4', gt_uint8, fps=args.fps)
+            write_video(output_dir / 'pred.mp4', pred_uint8, fps=args.fps)
             if args.save_lq:
-                torchvision.io.write_video(os.path.join(output_dir, 'lq.mp4'), lq_uint8, fps=args.fps / args.temporal_sf, **codec_kwargs)
+                write_video(output_dir / 'lq.mp4', lq_uint8, fps=args.fps / args.temporal_sf)
             logger.info(f"Results saved to {output_dir}")
             
     accelerator.end_training()
